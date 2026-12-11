@@ -1,0 +1,2487 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Super Mayo &amp; Fish Bros.</title>
+  <style>
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+    }
+
+    body {
+      background: #12131a;
+      color: #ffffff;
+      font-family: 'Courier New', Courier, monospace;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      min-height: 100vh;
+      overflow: hidden;
+      user-select: none;
+    }
+
+    #game-wrapper {
+      position: relative;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 10px;
+    }
+
+    canvas {
+      display: block;
+      width: min(960px, 96vw);
+      height: auto;
+      aspect-ratio: 16 / 9;
+      border: 4px solid #2c2f44;
+      border-radius: 8px;
+      box-shadow: 0 18px 50px rgba(0, 0, 0, 0.65);
+      background: #1a1b26;
+      cursor: pointer;
+    }
+
+    .controls-bar {
+      display: flex;
+      gap: 18px;
+      font-size: 13px;
+      color: #a9b1d6;
+      letter-spacing: 0.4px;
+    }
+
+    .controls-bar span b {
+      color: #ffd166;
+    }
+  </style>
+</head>
+<body>
+  <div id="game-wrapper">
+    <canvas id="gameCanvas" width="960" height="540"></canvas>
+    <div class="controls-bar">
+      <span><b>Move:</b> A / D or &larr; / &rarr;</span>
+      <span><b>Jump:</b> W / &uarr; / Space</span>
+      <span><b>Mute:</b> M</span>
+      <span><b>Restart:</b> R</span>
+    </div>
+  </div>
+
+  <script>
+    (() => {
+      'use strict';
+
+      const canvas = document.getElementById('gameCanvas');
+      const ctx = canvas.getContext('2d');
+
+      const VIEW_W = canvas.width;   // 960
+      const VIEW_H = canvas.height;  // 540
+      const TILE = 32;
+      const LEVEL_ROWS = 17;         // 17 * 32 = 544
+      const LEVEL_COLS = 270;        // Extended 3-zone level
+      const WORLD_W = LEVEL_COLS * TILE;
+      const WORLD_H = LEVEL_ROWS * TILE;
+
+      // Zone column boundaries (90 columns per zone)
+      const ZONE1_END_COL = 90;      // 0..89:   Kitchen
+      const ZONE2_END_COL = 180;     // 90..179: Fish Market
+      // 180..269: Dark Void
+
+      // Optional external audio file hooks (set to file paths/URLs if desired;
+      // leave as null to use the built-in procedural Web Audio API music).
+      const EXTERNAL_MUSIC_URLS = {
+        1: null, // e.g. 'audio/kitchen-cozy.mp3'
+        2: null, // e.g. 'audio/fish-market-nautical.mp3'
+        3: null  // e.g. 'audio/dark-void-vaudeville.mp3'
+      };
+
+      // Physics constants (tuned for classic Super Mario feel)
+      const GRAVITY = 1320;
+      const FALL_GRAVITY = 1850;
+      const JUMP_CUT_GRAVITY = 3100;
+      const MOVE_ACCEL = 880;
+      const TURN_ACCEL = 1850;
+      const AIR_ACCEL = 680;
+      const FRICTION = 1150;
+      const MAX_SPEED = 195;
+      const JUMP_VEL = -590;
+      const STOMP_VEL = -380;
+      const STOMP_HOLD_VEL = -520;
+      const MAX_FALL = 680;
+      const COYOTE_TIME = 0.11;
+      const JUMP_BUFFER = 0.12;
+
+      // Tile IDs
+      const T_EMPTY = 0;
+      const T_GROUND = 1;
+      const T_BRICK = 2;
+      const T_QBLOCK = 3;
+      const T_USED = 4;
+      const T_SOLID = 5;
+      const T_PIPE_TL = 6;
+      const T_PIPE_TR = 7;
+      const T_PIPE_BL = 8;
+      const T_PIPE_BR = 9;
+
+      const SOLID_TILES = new Set([
+        T_GROUND, T_BRICK, T_QBLOCK, T_USED, T_SOLID,
+        T_PIPE_TL, T_PIPE_TR, T_PIPE_BL, T_PIPE_BR
+      ]);
+
+      function getZoneByCol(c) {
+        if (c < ZONE1_END_COL) return 1;
+        if (c < ZONE2_END_COL) return 2;
+        return 3;
+      }
+
+      // =========================================================
+      // Web Audio API Sound Effects + Dynamic Zone Music
+      // =========================================================
+      class SoundFX {
+        constructor() {
+          this.ctx = null;
+          this.muted = false;
+        }
+
+        unlock() {
+          if (!this.ctx) {
+            const AudioCtx = window.AudioContext || window.webkitAudioContext;
+            if (AudioCtx) {
+              this.ctx = new AudioCtx();
+            }
+          }
+          if (this.ctx && this.ctx.state === 'suspended') {
+            this.ctx.resume().catch(() => {});
+          }
+          return this.ctx;
+        }
+
+        toggleMute() {
+          this.muted = !this.muted;
+          music.onMuteChanged(this.muted);
+        }
+
+        playTone(freqStart, freqEnd, duration, type = 'square', volume = 0.12, delay = 0) {
+          if (this.muted || !this.ctx) return;
+          const now = this.ctx.currentTime + delay;
+          const osc = this.ctx.createOscillator();
+          const gain = this.ctx.createGain();
+          osc.type = type;
+          osc.frequency.setValueAtTime(freqStart, now);
+          if (freqEnd !== freqStart) {
+            osc.frequency.exponentialRampToValueAtTime(Math.max(20, freqEnd), now + duration);
+          }
+          gain.gain.setValueAtTime(volume, now);
+          gain.gain.exponentialRampToValueAtTime(0.001, now + duration);
+          osc.connect(gain);
+          gain.connect(this.ctx.destination);
+          osc.start(now);
+          osc.stop(now + duration + 0.01);
+        }
+
+        jump(isSuper) {
+          this.playTone(isSuper ? 220 : 280, isSuper ? 540 : 660, 0.14, 'square', 0.1);
+        }
+
+        coin() {
+          this.playTone(988, 988, 0.06, 'square', 0.1, 0);
+          this.playTone(1319, 1319, 0.22, 'square', 0.1, 0.06);
+        }
+
+        bump() {
+          this.playTone(150, 85, 0.08, 'triangle', 0.15);
+        }
+
+        brickBreak() {
+          this.playTone(220, 70, 0.12, 'sawtooth', 0.13, 0);
+          this.playTone(160, 55, 0.12, 'square', 0.1, 0.03);
+        }
+
+        powerupAppear() {
+          const notes = [330, 392, 494, 659];
+          notes.forEach((n, i) => this.playTone(n, n, 0.06, 'triangle', 0.11, i * 0.05));
+        }
+
+        powerupCollect() {
+          const notes = [392, 494, 587, 784, 988, 1175];
+          notes.forEach((n, i) => this.playTone(n, n, 0.07, 'square', 0.1, i * 0.05));
+        }
+
+        stomp() {
+          this.playTone(320, 110, 0.11, 'square', 0.13);
+        }
+
+        shrink() {
+          const notes = [520, 400, 300, 200];
+          notes.forEach((n, i) => this.playTone(n, n * 0.85, 0.07, 'sawtooth', 0.11, i * 0.06));
+        }
+
+        death() {
+          const notes = [494, 466, 440, 392, 330, 262];
+          notes.forEach((n, i) => this.playTone(n, n * 0.92, 0.11, 'square', 0.12, i * 0.09));
+        }
+
+        win() {
+          const melody = [
+            [523, 0.09, 0.00],
+            [659, 0.09, 0.10],
+            [784, 0.09, 0.20],
+            [1046, 0.18, 0.30],
+            [784, 0.09, 0.50],
+            [1046, 0.40, 0.60]
+          ];
+          melody.forEach(([f, d, t]) => this.playTone(f, f, d, 'square', 0.11, t));
+        }
+
+        gameOver() {
+          const melody = [
+            [392, 0.18, 0.00],
+            [349, 0.18, 0.20],
+            [330, 0.18, 0.40],
+            [262, 0.45, 0.60]
+          ];
+          melody.forEach(([f, d, t]) => this.playTone(f, f * 0.95, d, 'triangle', 0.14, t));
+        }
+      }
+
+      class MusicManager {
+        constructor() {
+          this.currentZone = 0;
+          this.step = 0;
+          this.stepTimer = 0;
+          this.masterGain = null;
+          this.externalTracks = {};
+          this.activeExternal = null;
+          this.fadeTimer = 0;
+          this.isPlaying = false;
+
+          // Zone 1: Calm, cozy Kitchen theme (F major gentle lofi arpeggio, ~94 BPM)
+          this.zone1 = {
+            stepDur: 0.32,
+            lead: [
+              349.23, 440.00, 523.25, 440.00, 392.00, 440.00, 523.25, 659.25,
+              587.33, 523.25, 440.00, 392.00, 349.23, 0,      392.00, 440.00
+            ],
+            bass: [
+              174.61, 0,      261.63, 0,      196.00, 0,      261.63, 0,
+              146.83, 0,      220.00, 0,      130.81, 0,      196.00, 0
+            ]
+          };
+
+          // Zone 2: Upbeat, lively nautical Fish Market hornpipe (G major, ~138 BPM)
+          this.zone2 = {
+            stepDur: 0.17,
+            lead: [
+              392.00, 493.88, 587.33, 783.99, 739.99, 659.25, 587.33, 493.88,
+              523.25, 587.33, 659.25, 523.25, 587.33, 493.88, 440.00, 392.00,
+              392.00, 493.88, 587.33, 783.99, 880.00, 783.99, 659.25, 587.33,
+              659.25, 587.33, 493.88, 440.00, 392.00, 0,      440.00, 493.88
+            ],
+            bass: [
+              196.00, 293.66, 246.94, 293.66, 196.00, 293.66, 246.94, 293.66,
+              261.63, 329.63, 196.00, 293.66, 146.83, 220.00, 196.00, 293.66,
+              196.00, 293.66, 246.94, 293.66, 261.63, 329.63, 246.94, 293.66,
+              220.00, 293.66, 196.00, 246.94, 196.00, 0,      146.83, 196.00
+            ]
+          };
+
+          // Zone 3: Energetic 1920s jazz/vaudeville ("Ain't Heard Nothin' Yet" stride vibe, ~156 BPM)
+          this.zone3 = {
+            stepDur: 0.145,
+            lead: [
+              523.25, 0,      659.25, 622.25, 659.25, 783.99, 659.25, 523.25,
+              587.33, 659.25, 587.33, 523.25, 440.00, 523.25, 392.00, 0,
+              523.25, 587.33, 622.25, 659.25, 783.99, 880.00, 783.99, 659.25,
+              698.46, 659.25, 587.33, 523.25, 493.88, 523.25, 587.33, 0
+            ],
+            bass: [
+              130.81, 261.63, 196.00, 261.63, 130.81, 261.63, 196.00, 261.63,
+              146.83, 293.66, 196.00, 293.66, 130.81, 261.63, 196.00, 246.94,
+              130.81, 261.63, 196.00, 261.63, 164.81, 329.63, 220.00, 329.63,
+              174.61, 349.23, 196.00, 293.66, 130.81, 196.00, 261.63, 0
+            ]
+          };
+        }
+
+        ensureGain() {
+          const ctxAudio = sfx.ctx;
+          if (!ctxAudio) return null;
+          if (!this.masterGain) {
+            this.masterGain = ctxAudio.createGain();
+            this.masterGain.gain.value = sfx.muted ? 0 : 0.45;
+            this.masterGain.connect(ctxAudio.destination);
+          }
+          return this.masterGain;
+        }
+
+        onMuteChanged(muted) {
+          if (this.masterGain && sfx.ctx) {
+            this.masterGain.gain.setTargetAtTime(muted ? 0 : 0.45, sfx.ctx.currentTime, 0.04);
+          }
+          if (this.activeExternal) {
+            this.activeExternal.muted = muted;
+          }
+        }
+
+        stop() {
+          this.isPlaying = false;
+          if (this.activeExternal) {
+            this.activeExternal.pause();
+            this.activeExternal = null;
+          }
+        }
+
+        setZone(zone) {
+          if (this.currentZone === zone && this.isPlaying) return;
+          this.currentZone = zone;
+          this.step = 0;
+          this.stepTimer = 0;
+          this.isPlaying = true;
+
+          // Smooth fade-in on zone switch
+          if (this.masterGain && sfx.ctx && !sfx.muted) {
+            const now = sfx.ctx.currentTime;
+            this.masterGain.gain.cancelScheduledValues(now);
+            this.masterGain.gain.setValueAtTime(0.05, now);
+            this.masterGain.gain.linearRampToValueAtTime(0.45, now + 0.35);
+          }
+
+          // Optional external audio file playback hook
+          if (this.activeExternal) {
+            this.activeExternal.pause();
+            this.activeExternal = null;
+          }
+          const extUrl = EXTERNAL_MUSIC_URLS[zone];
+          if (extUrl) {
+            if (!this.externalTracks[zone]) {
+              const audio = new Audio(extUrl);
+              audio.loop = true;
+              audio.volume = 0.5;
+              this.externalTracks[zone] = audio;
+            }
+            const track = this.externalTracks[zone];
+            track.muted = sfx.muted;
+            track.currentTime = 0;
+            track.play().catch(() => {});
+            this.activeExternal = track;
+          }
+        }
+
+        update(dt, gameState, zone) {
+          if (gameState !== 'playing') {
+            if (this.isPlaying) this.stop();
+            return;
+          }
+
+          this.setZone(zone);
+
+          // If external audio track is active, skip procedural synth
+          if (this.activeExternal) return;
+          if (sfx.muted || !sfx.ctx) return;
+
+          const pattern = zone === 1 ? this.zone1 : (zone === 2 ? this.zone2 : this.zone3);
+          this.stepTimer += dt;
+          if (this.stepTimer >= pattern.stepDur) {
+            this.stepTimer -= pattern.stepDur;
+            this.playPatternStep(zone, pattern);
+            this.step = (this.step + 1) % pattern.lead.length;
+          }
+        }
+
+        playPatternStep(zone, pattern) {
+          const gainNode = this.ensureGain();
+          if (!gainNode) return;
+          const now = sfx.ctx.currentTime;
+          const leadFreq = pattern.lead[this.step];
+          const bassFreq = pattern.bass[this.step];
+
+          if (leadFreq > 0) {
+            const osc = sfx.ctx.createOscillator();
+            const g = sfx.ctx.createGain();
+            osc.type = zone === 1 ? 'sine' : (zone === 2 ? 'triangle' : 'square');
+            const vol = zone === 1 ? 0.08 : (zone === 2 ? 0.09 : 0.055);
+            const dur = pattern.stepDur * (zone === 1 ? 1.1 : 0.85);
+            osc.frequency.setValueAtTime(leadFreq, now);
+            g.gain.setValueAtTime(0.001, now);
+            g.gain.linearRampToValueAtTime(vol, now + 0.015);
+            g.gain.exponentialRampToValueAtTime(0.001, now + dur);
+            osc.connect(g);
+            g.connect(gainNode);
+            osc.start(now);
+            osc.stop(now + dur + 0.02);
+          }
+
+          if (bassFreq > 0) {
+            const osc = sfx.ctx.createOscillator();
+            const g = sfx.ctx.createGain();
+            osc.type = zone === 3 ? 'triangle' : 'sine';
+            const vol = zone === 1 ? 0.06 : 0.08;
+            const dur = pattern.stepDur * 0.9;
+            osc.frequency.setValueAtTime(bassFreq, now);
+            g.gain.setValueAtTime(vol, now);
+            g.gain.exponentialRampToValueAtTime(0.001, now + dur);
+            osc.connect(g);
+            g.connect(gainNode);
+            osc.start(now);
+            osc.stop(now + dur + 0.02);
+          }
+        }
+      }
+
+      const sfx = new SoundFX();
+      const music = new MusicManager();
+
+      // =========================================================
+      // Input Handling
+      // =========================================================
+      const keys = {
+        left: false,
+        right: false,
+        jump: false,
+        jumpPressed: false
+      };
+
+      function updateKey(code, isDown) {
+        if (code === 'ArrowLeft' || code === 'KeyA') keys.left = isDown;
+        if (code === 'ArrowRight' || code === 'KeyD') keys.right = isDown;
+        if (code === 'ArrowUp' || code === 'KeyW' || code === 'Space') {
+          if (isDown && !keys.jump) keys.jumpPressed = true;
+          keys.jump = isDown;
+        }
+      }
+
+      window.addEventListener('keydown', (e) => {
+        if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Space'].includes(e.code)) {
+          e.preventDefault();
+        }
+        sfx.unlock();
+
+        if (e.code === 'KeyM') {
+          sfx.toggleMute();
+          return;
+        }
+        if (e.code === 'KeyR' && game.state !== 'start') {
+          game.startNewGame();
+          return;
+        }
+        if (e.code === 'Enter' || e.code === 'Space') {
+          if (game.state === 'start' || game.state === 'gameover' || game.state === 'win') {
+            game.startNewGame();
+            return;
+          }
+        }
+        updateKey(e.code, true);
+      });
+
+      window.addEventListener('keyup', (e) => {
+        updateKey(e.code, false);
+      });
+
+      canvas.addEventListener('click', () => {
+        sfx.unlock();
+        if (game.state === 'start' || game.state === 'gameover' || game.state === 'win') {
+          game.startNewGame();
+        }
+      });
+
+      // =========================================================
+      // Extended 3-Zone Level Builder (270 columns)
+      // =========================================================
+      function createLevelData() {
+        const grid = Array.from({ length: LEVEL_ROWS }, () => new Array(LEVEL_COLS).fill(T_EMPTY));
+        const qContents = new Map();
+        const obstacleMeta = new Map();
+        const coins = [];
+        const enemies = [];
+
+        const setTile = (c, r, t) => {
+          if (r >= 0 && r < LEVEL_ROWS && c >= 0 && c < LEVEL_COLS) {
+            grid[r][c] = t;
+          }
+        };
+
+        const addQBlock = (c, r, content = 'coin') => {
+          setTile(c, r, T_QBLOCK);
+          qContents.set(`${c},${r}`, content);
+        };
+
+        const addTallObstacle = (c, height, style) => {
+          const safeH = Math.min(3, height); // Ensure every obstacle is comfortably jumpable
+          const topRow = 15 - safeH;
+          setTile(c, topRow, T_PIPE_TL);
+          setTile(c + 1, topRow, T_PIPE_TR);
+          for (let r = topRow + 1; r < 15; r++) {
+            setTile(c, r, T_PIPE_BL);
+            setTile(c + 1, r, T_PIPE_BR);
+          }
+          obstacleMeta.set(c, { style, height: safeH, topRow });
+        };
+
+        const addStair = (startC, width, ascending = true) => {
+          for (let i = 0; i < width; i++) {
+            const h = ascending ? i + 1 : width - i;
+            for (let r = 15 - h; r < 15; r++) {
+              setTile(startC + i, r, T_SOLID);
+            }
+          }
+        };
+
+        const addCoin = (c, r) => {
+          coins.push({
+            x: c * TILE + TILE / 2,
+            y: r * TILE + TILE / 2,
+            collected: false,
+            bobOffset: c * 0.45
+          });
+        };
+
+        const addEnemy = (c, dir = -1) => {
+          enemies.push({
+            x: c * TILE + 3,
+            y: 15 * TILE - 28,
+            w: 26,
+            h: 28,
+            vx: dir * 68,
+            vy: 0,
+            alive: true,
+            squished: false,
+            squishTimer: 0,
+            walkPhase: Math.random() * Math.PI * 2
+          });
+        };
+
+        // Ground with pits across all 3 zones
+        const pits = new Set();
+        const addPit = (start, len) => {
+          for (let c = start; c < start + len; c++) pits.add(c);
+        };
+        // Zone 1 pits
+        addPit(39, 2);
+        addPit(66, 2);
+        // Zone 2 pits
+        addPit(110, 3);
+        addPit(142, 2);
+        addPit(170, 2);
+        // Zone 3 pits
+        addPit(202, 3);
+        addPit(234, 2);
+
+        for (let c = 0; c < LEVEL_COLS; c++) {
+          if (!pits.has(c)) {
+            setTile(c, 15, T_GROUND);
+            setTile(c, 16, T_GROUND);
+          }
+        }
+
+        // =====================================================
+        // ZONE 1: KITCHEN (Cols 0..89)
+        // =====================================================
+        addQBlock(11, 11, 'coin');
+        setTile(15, 11, T_BRICK);
+        addQBlock(16, 11, 'fish'); // Fish #1
+        setTile(17, 11, T_BRICK);
+        addQBlock(18, 11, 'coin');
+        setTile(19, 11, T_BRICK);
+        addQBlock(17, 7, 'coin');
+        setTile(21, 14, T_SOLID); // Spice jar on counter
+        addEnemy(17, -1);
+
+        addTallObstacle(24, 2, 'toaster');
+        addEnemy(27, -1);
+        addEnemy(29, 1);
+        addCoin(27, 11);
+        addCoin(28, 11);
+
+        addTallObstacle(31, 3, 'pots');
+        addTallObstacle(36, 2, 'blender');
+        addCoin(39, 11);
+        addCoin(40, 11);
+
+        // Extended Kitchen Island section (cols 43..89)
+        for (let c = 44; c <= 50; c++) setTile(c, 11, T_BRICK);
+        addQBlock(47, 11, 'coin');
+        for (let c = 45; c <= 49; c++) addCoin(c, 10);
+        addEnemy(46, -1);
+        addEnemy(52, 1);
+
+        addTallObstacle(55, 2, 'pots');
+        setTile(59, 14, T_SOLID);
+        setTile(60, 14, T_SOLID);
+        addQBlock(61, 10, 'fish'); // Fish #2
+        addEnemy(63, -1);
+
+        // Pit at 66-67 with cutting-board bridge above
+        setTile(66, 11, T_BRICK);
+        setTile(67, 11, T_BRICK);
+        addCoin(66, 9);
+        addCoin(67, 9);
+
+        addTallObstacle(71, 3, 'blender');
+        addEnemy(74, -1);
+        addEnemy(77, 1);
+        for (let c = 75; c <= 80; c++) setTile(c, 11, T_BRICK);
+        addQBlock(78, 7, 'coin');
+        addTallObstacle(83, 2, 'toaster');
+        addEnemy(86, -1);
+
+        // =====================================================
+        // ZONE 2: FISH MARKET (Cols 90..179)
+        // =====================================================
+        for (let c = 92; c <= 97; c++) setTile(c, 11, T_BRICK); // Ice blocks
+        addQBlock(94, 11, 'fish'); // Fish #3
+        for (let c = 93; c <= 96; c++) addCoin(c, 10);
+        addEnemy(94, -1);
+        addEnemy(99, -1);
+
+        addTallObstacle(102, 3, 'crates');
+        addEnemy(106, -1);
+
+        // Pit at 110-112 with ice stepping stones
+        setTile(111, 12, T_BRICK);
+        addCoin(110, 10);
+        addCoin(111, 10);
+        addCoin(112, 10);
+
+        addTallObstacle(116, 2, 'buckets');
+        addEnemy(120, -1);
+        addEnemy(123, 1);
+
+        for (let c = 124; c <= 131; c++) setTile(c, 11, T_BRICK);
+        addQBlock(126, 7, 'coin');
+        setTile(127, 7, T_BRICK);
+        addQBlock(128, 7, 'fish'); // Fish #4
+        addQBlock(130, 7, 'coin');
+        addEnemy(127, -1);
+
+        addTallObstacle(135, 3, 'crates');
+        addEnemy(139, -1);
+
+        // Pit at 142-143
+        addCoin(142, 11);
+        addCoin(143, 11);
+
+        addTallObstacle(147, 2, 'buckets');
+        setTile(151, 14, T_SOLID);
+        setTile(152, 13, T_SOLID);
+        setTile(152, 14, T_SOLID);
+        addEnemy(155, -1);
+        addEnemy(158, 1);
+
+        for (let c = 158; c <= 163; c++) setTile(c, 11, T_BRICK);
+        addQBlock(160, 11, 'coin');
+        addTallObstacle(165, 3, 'crates');
+        addCoin(170, 11);
+        addCoin(171, 11);
+        addEnemy(174, -1);
+
+        // =====================================================
+        // ZONE 3: DARK VOID / FINE DINING (Cols 180..269)
+        // =====================================================
+        addStair(183, 3, true);
+        addTallObstacle(188, 3, 'candelabra');
+        addEnemy(192, -1);
+        addQBlock(195, 11, 'fish'); // Fish #5
+        setTile(194, 11, T_BRICK);
+        setTile(196, 11, T_BRICK);
+        addEnemy(198, -1);
+
+        // Pit at 202-204
+        setTile(203, 12, T_BRICK);
+        addCoin(202, 10);
+        addCoin(203, 10);
+        addCoin(204, 10);
+
+        addTallObstacle(208, 2, 'champagne');
+        addEnemy(212, -1);
+        addEnemy(215, 1);
+
+        for (let c = 216; c <= 222; c++) setTile(c, 11, T_BRICK);
+        addQBlock(219, 11, 'coin');
+        addQBlock(219, 7, 'fish'); // Fish #6
+        addEnemy(220, -1);
+
+        addTallObstacle(226, 3, 'candelabra');
+        addEnemy(230, -1);
+
+        // Pit at 234-235
+        addCoin(234, 11);
+        addCoin(235, 11);
+
+        addTallObstacle(238, 2, 'champagne');
+        setTile(242, 11, T_BRICK);
+        addQBlock(243, 11, 'coin');
+        setTile(244, 11, T_BRICK);
+        addEnemy(243, -1);
+        addEnemy(246, -1);
+
+        // Final fine-dining staircase up to flagpole
+        addStair(249, 5, true);
+
+        const flagpole = {
+          x: 257 * TILE + 12,
+          topY: 5 * TILE,
+          bottomY: 15 * TILE,
+          flagY: 5 * TILE + 10
+        };
+
+        const castle = {
+          x: 261 * TILE,
+          y: 15 * TILE - 128
+        };
+
+        return { grid, qContents, obstacleMeta, coins, enemies, flagpole, castle, pits };
+      }
+
+      // =========================================================
+      // Programmatic Sprite Renderers (Canvas 2D)
+      // =========================================================
+
+      function drawPlayer(ctx, p, time) {
+        if (p.invincibleTimer > 0 && Math.floor(p.invincibleTimer * 18) % 2 === 0) {
+          return;
+        }
+
+        ctx.save();
+        const cx = p.x + p.w / 2;
+        const bottomY = p.y + p.h;
+        ctx.translate(cx, bottomY);
+        ctx.scale(p.facing, 1);
+
+        const scale = p.isSuper ? 1.38 : 1.0;
+        ctx.scale(scale, scale);
+
+        const isRunning = Math.abs(p.vx) > 25 && p.onGround;
+        const isJumping = !p.onGround;
+        const runCycle = isRunning ? Math.sin(p.animTime * 16) : 0;
+        const idleBob = (!isRunning && !isJumping) ? Math.sin(time * 4) * 0.6 : 0;
+
+        // Back long straight hair
+        const hairSwing = isJumping ? -3 : (isRunning ? -2.5 + runCycle * 1.2 : 0);
+        ctx.fillStyle = '#4a2810';
+        ctx.beginPath();
+        ctx.moveTo(-7, -28 + idleBob);
+        ctx.lineTo(-10 + hairSwing, -10 + idleBob);
+        ctx.lineTo(-4 + hairSwing * 0.5, -10 + idleBob);
+        ctx.lineTo(-3, -24 + idleBob);
+        ctx.closePath();
+        ctx.fill();
+
+        // Back leg / shoe
+        const backLegAngle = isJumping ? -0.35 : -runCycle * 0.55;
+        ctx.save();
+        ctx.translate(-3, -10);
+        ctx.rotate(backLegAngle);
+        ctx.fillStyle = '#1d4ed8';
+        ctx.fillRect(-3, 0, 6, 7);
+        ctx.fillStyle = '#5c3317';
+        ctx.fillRect(-3, 6, 8, 4);
+        ctx.restore();
+
+        // Red shirt torso
+        ctx.fillStyle = '#e11d48';
+        ctx.fillRect(-6, -21 + idleBob, 12, 8);
+
+        // Back arm
+        const backArmAngle = isJumping ? -0.8 : runCycle * 0.6;
+        ctx.save();
+        ctx.translate(0, -19 + idleBob);
+        ctx.rotate(backArmAngle);
+        ctx.fillStyle = '#e11d48';
+        ctx.fillRect(-2, 0, 4, 6);
+        ctx.fillStyle = '#fcd5b5';
+        ctx.fillRect(-2, 5, 4, 3);
+        ctx.restore();
+
+        // Blue overalls
+        ctx.fillStyle = '#2563eb';
+        ctx.fillRect(-6, -15 + idleBob, 12, 6);
+        ctx.fillRect(-4, -19 + idleBob, 8, 5);
+        ctx.fillRect(-4, -21 + idleBob, 2, 3);
+        ctx.fillRect(2, -21 + idleBob, 2, 3);
+        ctx.fillStyle = '#fbbf24';
+        ctx.fillRect(-3.5, -18 + idleBob, 1.8, 1.8);
+        ctx.fillRect(1.7, -18 + idleBob, 1.8, 1.8);
+
+        // Front leg / shoe
+        const frontLegAngle = isJumping ? 0.35 : runCycle * 0.55;
+        ctx.save();
+        ctx.translate(3, -10);
+        ctx.rotate(frontLegAngle);
+        ctx.fillStyle = '#2563eb';
+        ctx.fillRect(-3, 0, 6, 7);
+        ctx.fillStyle = '#6b3e1b';
+        ctx.fillRect(-2, 6, 8, 4);
+        ctx.restore();
+
+        // Front arm
+        const frontArmAngle = isJumping ? -2.3 : -runCycle * 0.65;
+        ctx.save();
+        ctx.translate(0, -19 + idleBob);
+        ctx.rotate(frontArmAngle);
+        ctx.fillStyle = '#f43f5e';
+        ctx.fillRect(-2, 0, 4, 6);
+        ctx.fillStyle = '#fcd5b5';
+        ctx.fillRect(-2, 5, 4, 3);
+        ctx.restore();
+
+        // Head
+        ctx.fillStyle = '#fcd5b5';
+        ctx.beginPath();
+        ctx.arc(0, -26 + idleBob, 6.5, 0, Math.PI * 2);
+        ctx.fill();
+
+        ctx.fillStyle = '#1f2937';
+        ctx.fillRect(2.5, -27.5 + idleBob, 2, 2.5);
+        ctx.fillStyle = 'rgba(244, 63, 94, 0.35)';
+        ctx.fillRect(1.5, -24.5 + idleBob, 2.5, 1.5);
+
+        // Front/top long straight hair + bangs
+        ctx.fillStyle = '#5c3317';
+        ctx.beginPath();
+        ctx.arc(-0.5, -27.5 + idleBob, 6.8, Math.PI, Math.PI * 2);
+        ctx.fill();
+        ctx.fillRect(-7, -28 + idleBob, 4.5, 17);
+        ctx.fillRect(-2, -31 + idleBob, 7, 3.5);
+        ctx.fillStyle = '#e11d48';
+        ctx.fillRect(-5, -30 + idleBob, 3, 2);
+
+        ctx.restore();
+      }
+
+      function drawMayoJar(ctx, e) {
+        ctx.save();
+        const cx = e.x + e.w / 2;
+        const bottomY = e.y + e.h;
+        ctx.translate(cx, bottomY);
+
+        if (e.squished) {
+          ctx.fillStyle = '#f8fafc';
+          ctx.fillRect(-14, -8, 28, 8);
+          ctx.fillStyle = '#facc15';
+          ctx.fillRect(-13, -6, 26, 4);
+          ctx.fillStyle = '#dc2626';
+          ctx.fillRect(-11, -11, 22, 4);
+          ctx.restore();
+          return;
+        }
+
+        const legSwing = Math.sin(e.walkPhase) * 3.5;
+
+        ctx.fillStyle = '#334155';
+        ctx.fillRect(-7 + legSwing, -5, 5, 5);
+        ctx.fillRect(2 - legSwing, -5, 5, 5);
+        ctx.fillStyle = '#1e293b';
+        ctx.fillRect(-8 + legSwing, -2, 6, 2);
+        ctx.fillRect(2 - legSwing, -2, 6, 2);
+
+        ctx.fillStyle = '#f8fafc';
+        ctx.strokeStyle = '#cbd5e1';
+        ctx.lineWidth = 1.2;
+        ctx.beginPath();
+        ctx.roundRect(-10, -23, 20, 19, 4);
+        ctx.fill();
+        ctx.stroke();
+
+        ctx.fillStyle = '#f1f5f9';
+        ctx.fillRect(-8, -25, 16, 3);
+
+        ctx.fillStyle = '#facc15';
+        ctx.fillRect(-9.5, -17, 19, 9);
+        ctx.fillStyle = '#eab308';
+        ctx.fillRect(-9.5, -10, 19, 2);
+
+        ctx.fillStyle = '#1e293b';
+        ctx.fillRect(-5, -21, 2.5, 3);
+        ctx.fillRect(2.5, -21, 2.5, 3);
+        ctx.strokeStyle = '#1e293b';
+        ctx.lineWidth = 1.5;
+        ctx.beginPath();
+        ctx.moveTo(-6, -22.5);
+        ctx.lineTo(-2, -21);
+        ctx.moveTo(6, -22.5);
+        ctx.lineTo(2, -21);
+        ctx.stroke();
+
+        ctx.fillStyle = '#dc2626';
+        ctx.beginPath();
+        ctx.roundRect(-9, -29, 18, 5, 2);
+        ctx.fill();
+        ctx.fillStyle = '#991b1b';
+        for (let lx = -6; lx <= 6; lx += 4) {
+          ctx.fillRect(lx, -28.5, 1.5, 4);
+        }
+
+        ctx.fillStyle = 'rgba(255, 255, 255, 0.75)';
+        ctx.fillRect(-7.5, -22, 2, 13);
+
+        ctx.restore();
+      }
+
+      function drawFish(ctx, item) {
+        ctx.save();
+        const cx = item.x + item.w / 2;
+        const cy = item.y + item.h / 2;
+        ctx.translate(cx, cy);
+        ctx.scale(item.vx >= 0 ? 1 : -1, 1);
+
+        ctx.fillStyle = '#3b82f6';
+        ctx.beginPath();
+        ctx.moveTo(-9, 0);
+        ctx.lineTo(-15, -6);
+        ctx.lineTo(-13, 0);
+        ctx.lineTo(-15, 6);
+        ctx.closePath();
+        ctx.fill();
+
+        ctx.fillStyle = '#60a5fa';
+        ctx.beginPath();
+        ctx.moveTo(-3, -6);
+        ctx.lineTo(2, -11);
+        ctx.lineTo(5, -6);
+        ctx.closePath();
+        ctx.fill();
+
+        const grad = ctx.createLinearGradient(0, -7, 0, 7);
+        grad.addColorStop(0, '#1d4ed8');
+        grad.addColorStop(0.45, '#60a5fa');
+        grad.addColorStop(0.6, '#e2e8f0');
+        grad.addColorStop(1, '#94a3b8');
+        ctx.fillStyle = grad;
+
+        ctx.beginPath();
+        ctx.ellipse(0, 0, 11, 7, 0, 0, Math.PI * 2);
+        ctx.fill();
+
+        ctx.strokeStyle = '#334155';
+        ctx.lineWidth = 1.2;
+        ctx.beginPath();
+        ctx.arc(4, 0, 4, Math.PI * 0.65, Math.PI * 1.35);
+        ctx.stroke();
+
+        ctx.fillStyle = '#ffffff';
+        ctx.beginPath();
+        ctx.arc(6.5, -1.8, 2.2, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = '#0f172a';
+        ctx.beginPath();
+        ctx.arc(7, -1.8, 1.1, 0, Math.PI * 2);
+        ctx.fill();
+
+        ctx.fillStyle = 'rgba(255, 255, 255, 0.55)';
+        ctx.beginPath();
+        ctx.ellipse(0, 2, 6, 2, 0, 0, Math.PI * 2);
+        ctx.fill();
+
+        ctx.restore();
+      }
+
+      // =========================================================
+      // Main Game Object
+      // =========================================================
+      class Game {
+        constructor() {
+          this.state = 'start';
+          this.score = 0;
+          this.coinsCount = 0;
+          this.lives = 3;
+          this.time = 0;
+          this.cameraX = 0;
+          this.highScore = 0;
+
+          this.level = createLevelData();
+          this.resetEntities();
+        }
+
+        startNewGame() {
+          this.score = 0;
+          this.coinsCount = 0;
+          this.lives = 3;
+          this.level = createLevelData();
+          this.resetEntities();
+          this.state = 'playing';
+        }
+
+        resetEntities() {
+          this.player = {
+            x: 3 * TILE,
+            y: 13 * TILE,
+            w: 22,
+            h: 30,
+            vx: 0,
+            vy: 0,
+            facing: 1,
+            onGround: false,
+            isSuper: false,
+            invincibleTimer: 0,
+            coyoteTimer: 0,
+            jumpBuffer: 0,
+            animTime: 0,
+            stompCombo: 0
+          };
+          this.cameraX = 0;
+          this.items = [];
+          this.particles = [];
+          this.popups = [];
+          this.bumpingBlocks = [];
+          this.deathTimer = 0;
+          this.winTimer = 0;
+        }
+
+        respawnPlayer() {
+          this.player.x = 3 * TILE;
+          this.player.y = 13 * TILE;
+          this.player.vx = 0;
+          this.player.vy = 0;
+          this.player.facing = 1;
+          this.player.isSuper = false;
+          this.player.w = 22;
+          this.player.h = 30;
+          this.player.invincibleTimer = 1.5;
+          this.player.onGround = false;
+          this.cameraX = 0;
+          this.items = [];
+          this.state = 'playing';
+        }
+
+        addScore(pts, x, y, label = null) {
+          this.score += pts;
+          if (this.score > this.highScore) this.highScore = this.score;
+          if (x !== undefined && y !== undefined) {
+            this.popups.push({
+              x,
+              y,
+              text: label || `+${pts}`,
+              timer: 0.75
+            });
+          }
+        }
+
+        getTile(c, r) {
+          if (c < 0 || c >= LEVEL_COLS || r < 0 || r >= LEVEL_ROWS) return T_EMPTY;
+          return this.level.grid[r][c];
+        }
+
+        isSolid(c, r) {
+          return SOLID_TILES.has(this.getTile(c, r));
+        }
+
+        getCurrentZone() {
+          const playerCol = Math.floor((this.player.x + this.player.w / 2) / TILE);
+          return getZoneByCol(playerCol);
+        }
+
+        update(dt) {
+          this.time += dt;
+          this.updateEffects(dt);
+          music.update(dt, this.state, this.getCurrentZone());
+
+          if (this.state === 'start' || this.state === 'gameover' || this.state === 'win') {
+            keys.jumpPressed = false;
+            return;
+          }
+
+          if (this.state === 'dying') {
+            this.deathTimer -= dt;
+            this.player.vy += GRAVITY * dt;
+            this.player.y += this.player.vy * dt;
+            if (this.deathTimer <= 0) {
+              this.lives -= 1;
+              if (this.lives <= 0) {
+                this.state = 'gameover';
+                sfx.gameOver();
+              } else {
+                this.respawnPlayer();
+              }
+            }
+            keys.jumpPressed = false;
+            return;
+          }
+
+          if (this.state === 'win_slide') {
+            this.updateWinSlide(dt);
+            keys.jumpPressed = false;
+            return;
+          }
+
+          this.updatePlayer(dt);
+          this.updateEnemies(dt);
+          this.updateItems(dt);
+          this.updateCoins(dt);
+          this.checkFlagpole();
+
+          keys.jumpPressed = false;
+        }
+
+        updatePlayer(dt) {
+          const p = this.player;
+          if (p.invincibleTimer > 0) p.invincibleTimer = Math.max(0, p.invincibleTimer - dt);
+
+          const dir = (keys.right ? 1 : 0) - (keys.left ? 1 : 0);
+          const isTurning = dir !== 0 && p.vx !== 0 && Math.sign(dir) !== Math.sign(p.vx);
+          const accel = p.onGround ? (isTurning ? TURN_ACCEL : MOVE_ACCEL) : AIR_ACCEL;
+
+          if (dir !== 0) {
+            p.vx += dir * accel * dt;
+            p.vx = Math.max(-MAX_SPEED, Math.min(MAX_SPEED, p.vx));
+            p.facing = dir;
+          } else {
+            const decel = FRICTION * dt;
+            if (Math.abs(p.vx) <= decel) {
+              p.vx = 0;
+            } else {
+              p.vx -= Math.sign(p.vx) * decel;
+            }
+          }
+
+          if (Math.abs(p.vx) > 15 && p.onGround) {
+            p.animTime += dt * (Math.abs(p.vx) / 145);
+          }
+
+          if (p.onGround) {
+            p.coyoteTimer = COYOTE_TIME;
+            p.stompCombo = 0;
+          } else {
+            p.coyoteTimer = Math.max(0, p.coyoteTimer - dt);
+          }
+
+          if (keys.jumpPressed) {
+            p.jumpBuffer = JUMP_BUFFER;
+          } else {
+            p.jumpBuffer = Math.max(0, p.jumpBuffer - dt);
+          }
+
+          if (p.jumpBuffer > 0 && p.coyoteTimer > 0) {
+            p.vy = JUMP_VEL;
+            p.onGround = false;
+            p.coyoteTimer = 0;
+            p.jumpBuffer = 0;
+            sfx.jump(p.isSuper);
+          }
+
+          // Smooth variable jump height & classic Mario gravity arc
+          let grav = GRAVITY;
+          if (p.vy >= 0) {
+            grav = FALL_GRAVITY;
+          } else if (!keys.jump) {
+            grav = JUMP_CUT_GRAVITY;
+          }
+          p.vy = Math.min(MAX_FALL, p.vy + grav * dt);
+
+          p.x += p.vx * dt;
+          if (p.x < 0) {
+            p.x = 0;
+            p.vx = 0;
+          }
+          if (p.x + p.w > WORLD_W) {
+            p.x = WORLD_W - p.w;
+            p.vx = 0;
+          }
+          this.resolveHorizontal(p);
+
+          p.y += p.vy * dt;
+          p.onGround = false;
+          this.resolveVertical(p, true);
+
+          if (p.y > WORLD_H + 40) {
+            this.triggerDeath();
+          }
+
+          const targetCam = p.x - VIEW_W * 0.38;
+          this.cameraX = Math.max(0, Math.min(WORLD_W - VIEW_W, targetCam));
+        }
+
+        resolveHorizontal(ent) {
+          const topRow = Math.floor((ent.y + 2) / TILE);
+          const botRow = Math.floor((ent.y + ent.h - 2) / TILE);
+
+          if (ent.vx > 0) {
+            const rightCol = Math.floor((ent.x + ent.w) / TILE);
+            for (let r = topRow; r <= botRow; r++) {
+              if (this.isSolid(rightCol, r)) {
+                ent.x = rightCol * TILE - ent.w;
+                ent.vx = 0;
+                return true;
+              }
+            }
+          } else if (ent.vx < 0) {
+            const leftCol = Math.floor(ent.x / TILE);
+            for (let r = topRow; r <= botRow; r++) {
+              if (this.isSolid(leftCol, r)) {
+                ent.x = (leftCol + 1) * TILE;
+                ent.vx = 0;
+                return true;
+              }
+            }
+          }
+          return false;
+        }
+
+        resolveVertical(ent, isPlayer = false) {
+          const leftCol = Math.floor((ent.x + 2) / TILE);
+          const rightCol = Math.floor((ent.x + ent.w - 2) / TILE);
+
+          if (ent.vy > 0) {
+            const botRow = Math.floor((ent.y + ent.h) / TILE);
+            for (let c = leftCol; c <= rightCol; c++) {
+              if (this.isSolid(c, botRow)) {
+                ent.y = botRow * TILE - ent.h;
+                ent.vy = 0;
+                ent.onGround = true;
+                return;
+              }
+            }
+          } else if (ent.vy < 0) {
+            const topRow = Math.floor(ent.y / TILE);
+            for (let c = leftCol; c <= rightCol; c++) {
+              if (this.isSolid(c, topRow)) {
+                ent.y = (topRow + 1) * TILE;
+                ent.vy = 0;
+                if (isPlayer) {
+                  this.onHeadHitBlock(c, topRow);
+                }
+                return;
+              }
+            }
+          }
+        }
+
+        onHeadHitBlock(c, r) {
+          const tile = this.getTile(c, r);
+          if (tile === T_QBLOCK) {
+            this.level.grid[r][c] = T_USED;
+            this.bumpingBlocks.push({ c, r, timer: 0.16 });
+            const key = `${c},${r}`;
+            const content = this.level.qContents.get(key) || 'coin';
+
+            if (content === 'fish') {
+              sfx.powerupAppear();
+              this.items.push({
+                x: c * TILE + 4,
+                y: r * TILE,
+                targetY: (r - 1) * TILE + 8,
+                w: 24,
+                h: 20,
+                vx: 95,
+                vy: 0,
+                emerging: true,
+                onGround: false
+              });
+            } else {
+              sfx.coin();
+              this.coinsCount += 1;
+              this.addScore(200, c * TILE + TILE / 2, r * TILE - 10, '+200');
+              this.spawnCoinBurst(c * TILE + TILE / 2, r * TILE);
+            }
+          } else if (tile === T_BRICK) {
+            if (this.player.isSuper) {
+              this.level.grid[r][c] = T_EMPTY;
+              sfx.brickBreak();
+              this.addScore(50);
+              this.spawnBrickDebris(c * TILE + TILE / 2, r * TILE + TILE / 2, getZoneByCol(c));
+            } else {
+              sfx.bump();
+              this.bumpingBlocks.push({ c, r, timer: 0.14 });
+            }
+          } else if (tile === T_USED || tile === T_SOLID) {
+            sfx.bump();
+          }
+        }
+
+        spawnBrickDebris(x, y, zone) {
+          const color = zone === 1 ? '#b45309' : (zone === 2 ? '#bae6fd' : '#cbd5e1');
+          const dirs = [
+            [-120, -320], [120, -320],
+            [-80, -210], [80, -210]
+          ];
+          dirs.forEach(([vx, vy]) => {
+            this.particles.push({ x, y, vx, vy, size: 7, color, timer: 0.7 });
+          });
+        }
+
+        spawnCoinBurst(x, y) {
+          this.particles.push({
+            x, y, vx: 0, vy: -260,
+            size: 10,
+            color: '#facc15',
+            isCoin: true,
+            timer: 0.35
+          });
+        }
+
+        updateEnemies(dt) {
+          const p = this.player;
+          for (const e of this.level.enemies) {
+            if (!e.alive) continue;
+
+            if (e.squished) {
+              e.squishTimer -= dt;
+              if (e.squishTimer <= 0) e.alive = false;
+              continue;
+            }
+
+            if (e.x > this.cameraX + VIEW_W + 180 || e.x + e.w < this.cameraX - 180) {
+              continue;
+            }
+
+            e.walkPhase += dt * 10;
+            e.vy = Math.min(MAX_FALL, e.vy + GRAVITY * dt);
+
+            const prevVx = e.vx;
+            e.x += e.vx * dt;
+            if (this.resolveHorizontal(e) || e.x <= 0) {
+              e.vx = -prevVx;
+            }
+
+            e.y += e.vy * dt;
+            e.onGround = false;
+            this.resolveVertical(e, false);
+
+            if (e.y > WORLD_H + 50) {
+              e.alive = false;
+              continue;
+            }
+
+            if (this.rectsOverlap(p, e)) {
+              const playerFalling = p.vy > 0;
+              const stompWindow = (p.y + p.h) - e.y < 18;
+
+              if (playerFalling && stompWindow) {
+                e.squished = true;
+                e.squishTimer = 0.4;
+                p.vy = keys.jump ? STOMP_HOLD_VEL : STOMP_VEL;
+                p.stompCombo += 1;
+                const pts = 100 * Math.pow(2, Math.min(3, p.stompCombo - 1));
+                sfx.stomp();
+                this.addScore(pts, e.x + e.w / 2, e.y, `+${pts}`);
+              } else if (p.invincibleTimer <= 0) {
+                this.damagePlayer();
+              }
+            }
+          }
+        }
+
+        updateItems(dt) {
+          const p = this.player;
+          for (let i = this.items.length - 1; i >= 0; i--) {
+            const item = this.items[i];
+
+            if (item.emerging) {
+              item.y -= 58 * dt;
+              if (item.y <= item.targetY) {
+                item.y = item.targetY;
+                item.emerging = false;
+              }
+            } else {
+              item.vy = Math.min(MAX_FALL, item.vy + GRAVITY * dt);
+              const prevVx = item.vx;
+              item.x += item.vx * dt;
+              if (this.resolveHorizontal(item) || item.x <= 0) {
+                item.vx = -prevVx;
+              }
+              item.y += item.vy * dt;
+              item.onGround = false;
+              this.resolveVertical(item, false);
+
+              if (item.y > WORLD_H + 50) {
+                this.items.splice(i, 1);
+                continue;
+              }
+            }
+
+            if (this.rectsOverlap(p, item)) {
+              this.items.splice(i, 1);
+              sfx.powerupCollect();
+              this.addScore(1000, p.x + p.w / 2, p.y - 10, '+1000');
+              if (!p.isSuper) {
+                const oldBottom = p.y + p.h;
+                p.isSuper = true;
+                p.w = 28;
+                p.h = 42;
+                p.y = oldBottom - p.h;
+                p.invincibleTimer = 0.6;
+                const rightCol = Math.floor((p.x + p.w - 1) / TILE);
+                const topRow = Math.floor((p.y + 2) / TILE);
+                const botRow = Math.floor((p.y + p.h - 2) / TILE);
+                for (let r = topRow; r <= botRow; r++) {
+                  if (this.isSolid(rightCol, r)) {
+                    p.x = rightCol * TILE - p.w;
+                    break;
+                  }
+                }
+              }
+            }
+          }
+        }
+
+        updateCoins(dt) {
+          const p = this.player;
+          for (const c of this.level.coins) {
+            if (c.collected) continue;
+            const coinBox = { x: c.x - 10, y: c.y - 10, w: 20, h: 20 };
+            if (this.rectsOverlap(p, coinBox)) {
+              c.collected = true;
+              this.coinsCount += 1;
+              sfx.coin();
+              this.addScore(100, c.x, c.y - 10, '+100');
+            }
+          }
+        }
+
+        damagePlayer() {
+          const p = this.player;
+          if (p.isSuper) {
+            const oldBottom = p.y + p.h;
+            p.isSuper = false;
+            p.w = 22;
+            p.h = 30;
+            p.y = oldBottom - p.h;
+            p.invincibleTimer = 1.6;
+            sfx.shrink();
+          } else {
+            this.triggerDeath();
+          }
+        }
+
+        triggerDeath() {
+          this.state = 'dying';
+          this.deathTimer = 1.45;
+          this.player.vy = -520;
+          this.player.vx = 0;
+          sfx.death();
+        }
+
+        checkFlagpole() {
+          const fp = this.level.flagpole;
+          const p = this.player;
+          if (p.x + p.w >= fp.x && p.x <= fp.x + 12 && p.y + p.h >= fp.topY) {
+            this.state = 'win_slide';
+            this.winTimer = 0;
+            p.vx = 0;
+            p.vy = 0;
+            p.x = fp.x - p.w + 4;
+            const heightRatio = Math.max(0, Math.min(1, (fp.bottomY - p.y) / (fp.bottomY - fp.topY)));
+            const bonus = Math.round((500 + heightRatio * 2000) / 100) * 100;
+            this.addScore(bonus, fp.x, p.y, `+${bonus}`);
+            sfx.win();
+          }
+        }
+
+        updateWinSlide(dt) {
+          const p = this.player;
+          const fp = this.level.flagpole;
+          const groundY = fp.bottomY - p.h;
+
+          if (p.y < groundY) {
+            p.y = Math.min(groundY, p.y + 210 * dt);
+            fp.flagY = Math.min(fp.bottomY - 26, fp.flagY + 210 * dt);
+          } else {
+            this.winTimer += dt;
+            p.facing = 1;
+            const castleDoorX = this.level.castle.x + 44;
+            if (p.x < castleDoorX) {
+              p.vx = 135;
+              p.x += p.vx * dt;
+              p.animTime += dt;
+              p.onGround = true;
+            } else {
+              p.vx = 0;
+              if (this.winTimer > 1.4) {
+                this.state = 'win';
+              }
+            }
+          }
+        }
+
+        updateEffects(dt) {
+          for (let i = this.bumpingBlocks.length - 1; i >= 0; i--) {
+            this.bumpingBlocks[i].timer -= dt;
+            if (this.bumpingBlocks[i].timer <= 0) this.bumpingBlocks.splice(i, 1);
+          }
+
+          for (let i = this.particles.length - 1; i >= 0; i--) {
+            const pt = this.particles[i];
+            pt.x += pt.vx * dt;
+            pt.y += pt.vy * dt;
+            pt.vy += 900 * dt;
+            pt.timer -= dt;
+            if (pt.timer <= 0) this.particles.splice(i, 1);
+          }
+
+          for (let i = this.popups.length - 1; i >= 0; i--) {
+            const pop = this.popups[i];
+            pop.y -= 42 * dt;
+            pop.timer -= dt;
+            if (pop.timer <= 0) this.popups.splice(i, 1);
+          }
+        }
+
+        rectsOverlap(a, b) {
+          return (
+            a.x < b.x + b.w &&
+            a.x + a.w > b.x &&
+            a.y < b.y + b.h &&
+            a.y + a.h > b.y
+          );
+        }
+
+        // =========================================================
+        // Zone-Themed Backgrounds (Smooth Parallax)
+        // =========================================================
+        render() {
+          this.drawParallaxBackgrounds();
+
+          ctx.save();
+          ctx.translate(-Math.floor(this.cameraX), 0);
+
+          this.drawCastle();
+          this.drawFlagpole();
+          this.drawTiles();
+          this.drawZone3TableDetails();
+          this.drawCoins();
+
+          for (const item of this.items) {
+            drawFish(ctx, item);
+          }
+
+          for (const e of this.level.enemies) {
+            if (!e.alive) continue;
+            if (e.x > this.cameraX + VIEW_W + 64 || e.x + e.w < this.cameraX - 64) continue;
+            drawMayoJar(ctx, e);
+          }
+
+          if (this.state !== 'win') {
+            drawPlayer(ctx, this.player, this.time);
+          }
+
+          for (const pt of this.particles) {
+            ctx.fillStyle = pt.color;
+            if (pt.isCoin) {
+              ctx.beginPath();
+              ctx.ellipse(pt.x, pt.y, 5, 8, 0, 0, Math.PI * 2);
+              ctx.fill();
+            } else {
+              ctx.fillRect(pt.x - pt.size / 2, pt.y - pt.size / 2, pt.size, pt.size);
+            }
+          }
+
+          ctx.font = 'bold 14px "Courier New", monospace';
+          ctx.textAlign = 'center';
+          for (const pop of this.popups) {
+            ctx.fillStyle = '#000000';
+            ctx.fillText(pop.text, pop.x + 1, pop.y + 1);
+            ctx.fillStyle = '#ffffff';
+            ctx.fillText(pop.text, pop.x, pop.y);
+          }
+
+          ctx.restore();
+
+          this.drawHUD();
+          this.drawOverlays();
+        }
+
+        drawParallaxBackgrounds() {
+          const z1EndScreen = ZONE1_END_COL * TILE - this.cameraX;
+          const z2EndScreen = ZONE2_END_COL * TILE - this.cameraX;
+
+          ctx.fillStyle = '#050508';
+          ctx.fillRect(0, 0, VIEW_W, VIEW_H);
+
+          if (z2EndScreen > -120 && z1EndScreen < VIEW_W + 120) {
+            const xStart = Math.max(0, z1EndScreen - 60);
+            const xEnd = Math.min(VIEW_W, z2EndScreen + 60);
+            if (xEnd > xStart) {
+              ctx.save();
+              ctx.beginPath();
+              ctx.rect(xStart, 0, xEnd - xStart, VIEW_H);
+              ctx.clip();
+              this.drawFishMarketBackground();
+              ctx.restore();
+            }
+          }
+
+          if (z1EndScreen > 0) {
+            const xEnd = Math.min(VIEW_W, z1EndScreen);
+            ctx.save();
+            ctx.beginPath();
+            ctx.rect(0, 0, xEnd, VIEW_H);
+            ctx.clip();
+            this.drawKitchenBackground();
+            ctx.restore();
+          }
+
+          if (z2EndScreen < VIEW_W) {
+            const xStart = Math.max(0, z2EndScreen);
+            ctx.save();
+            ctx.beginPath();
+            ctx.rect(xStart, 0, VIEW_W - xStart, VIEW_H);
+            ctx.clip();
+            this.drawDarkVoidBackground(xStart);
+            ctx.restore();
+          }
+
+          if (z1EndScreen > -80 && z1EndScreen < VIEW_W + 80) {
+            const g1 = ctx.createLinearGradient(z1EndScreen - 55, 0, z1EndScreen + 55, 0);
+            g1.addColorStop(0, 'rgba(244, 236, 216, 0)');
+            g1.addColorStop(0.5, 'rgba(30, 41, 59, 0.35)');
+            g1.addColorStop(1, 'rgba(30, 58, 95, 0)');
+            ctx.fillStyle = g1;
+            ctx.fillRect(z1EndScreen - 55, 0, 110, VIEW_H);
+          }
+
+          if (z2EndScreen > -100 && z2EndScreen < VIEW_W + 100) {
+            const g2 = ctx.createLinearGradient(z2EndScreen - 80, 0, z2EndScreen + 80, 0);
+            g2.addColorStop(0, 'rgba(5, 5, 8, 0)');
+            g2.addColorStop(0.5, 'rgba(5, 5, 8, 0.78)');
+            g2.addColorStop(1, 'rgba(5, 5, 8, 0)');
+            ctx.fillStyle = g2;
+            ctx.fillRect(z2EndScreen - 80, 0, 160, VIEW_H);
+          }
+        }
+
+        drawKitchenBackground() {
+          ctx.fillStyle = '#f5ecd8';
+          ctx.fillRect(0, 0, VIEW_W, VIEW_H);
+
+          const pOff = (this.cameraX * 0.35) % 64;
+          ctx.strokeStyle = '#e2d5b7';
+          ctx.lineWidth = 1.5;
+          for (let y = 42; y < 480; y += 28) {
+            ctx.beginPath();
+            ctx.moveTo(0, y);
+            ctx.lineTo(VIEW_W, y);
+            ctx.stroke();
+            const rowOffset = (Math.floor(y / 28) % 2) * 32;
+            for (let x = -pOff + rowOffset - 64; x < VIEW_W + 64; x += 64) {
+              ctx.beginPath();
+              ctx.moveTo(x, y);
+              ctx.lineTo(x, y + 28);
+              ctx.stroke();
+            }
+          }
+
+          const cabPeriod = 260;
+          const cabOff = (this.cameraX * 0.45) % cabPeriod;
+          for (let x = -cabOff - cabPeriod; x < VIEW_W + cabPeriod; x += cabPeriod) {
+            ctx.fillStyle = '#d9b382';
+            ctx.fillRect(x, 54, 170, 96);
+            ctx.strokeStyle = '#9c7244';
+            ctx.lineWidth = 2;
+            ctx.strokeRect(x, 54, 170, 96);
+            ctx.strokeRect(x + 8, 62, 74, 80);
+            ctx.strokeRect(x + 88, 62, 74, 80);
+
+            ctx.fillStyle = '#fbbf24';
+            ctx.beginPath();
+            ctx.arc(x + 74, 128, 3.5, 0, Math.PI * 2);
+            ctx.arc(x + 96, 128, 3.5, 0, Math.PI * 2);
+            ctx.fill();
+
+            const railX = x + 178;
+            ctx.fillStyle = '#64748b';
+            ctx.fillRect(railX, 118, 74, 4);
+
+            ctx.fillStyle = '#94a3b8';
+            ctx.fillRect(railX + 14, 122, 3, 28);
+            ctx.beginPath();
+            ctx.arc(railX + 15.5, 154, 7, 0, Math.PI);
+            ctx.fill();
+
+            ctx.fillStyle = '#475569';
+            ctx.fillRect(railX + 36, 122, 3, 22);
+            ctx.fillStyle = '#cbd5e1';
+            ctx.fillRect(railX + 31, 144, 13, 16);
+
+            ctx.fillStyle = '#334155';
+            ctx.fillRect(railX + 58, 122, 3, 18);
+            ctx.beginPath();
+            ctx.arc(railX + 59.5, 150, 12, 0, Math.PI * 2);
+            ctx.fill();
+            ctx.fillStyle = '#1e293b';
+            ctx.beginPath();
+            ctx.arc(railX + 59.5, 150, 8.5, 0, Math.PI * 2);
+            ctx.fill();
+          }
+        }
+
+        drawFishMarketBackground() {
+          const bg = ctx.createLinearGradient(0, 0, 0, VIEW_H);
+          bg.addColorStop(0, '#1e3a5f');
+          bg.addColorStop(0.65, '#3b6e8c');
+          bg.addColorStop(1, '#6497b1');
+          ctx.fillStyle = bg;
+          ctx.fillRect(0, 0, VIEW_W, VIEW_H);
+
+          const signPeriod = 280;
+          const sOff = (this.cameraX * 0.35) % signPeriod;
+          for (let x = -sOff - signPeriod; x < VIEW_W + signPeriod; x += signPeriod) {
+            ctx.strokeStyle = '#cbd5e1';
+            ctx.lineWidth = 2;
+            ctx.beginPath();
+            ctx.moveTo(x + 30, 42);
+            ctx.lineTo(x + 30, 74);
+            ctx.moveTo(x + 120, 42);
+            ctx.lineTo(x + 120, 74);
+            ctx.stroke();
+
+            ctx.fillStyle = '#78350f';
+            ctx.fillRect(x + 18, 72, 114, 34);
+            ctx.strokeStyle = '#fbbf24';
+            ctx.lineWidth = 2;
+            ctx.strokeRect(x + 20, 74, 110, 30);
+
+            ctx.fillStyle = '#fef08a';
+            ctx.font = 'bold 13px "Courier New", monospace';
+            ctx.textAlign = 'center';
+            ctx.fillText('FRESH FISH', x + 75, 93);
+          }
+
+          const stallPeriod = 240;
+          const stOff = (this.cameraX * 0.5) % stallPeriod;
+          for (let x = -stOff - stallPeriod; x < VIEW_W + stallPeriod; x += stallPeriod) {
+            ctx.fillStyle = '#7c2d12';
+            ctx.fillRect(x + 10, 175, 10, 290);
+            ctx.fillRect(x + 180, 175, 10, 290);
+
+            for (let s = 0; s < 6; s++) {
+              ctx.fillStyle = s % 2 === 0 ? '#ef4444' : '#f8fafc';
+              ctx.fillRect(x + s * 33, 155, 33, 30);
+            }
+            ctx.fillStyle = '#b91c1c';
+            ctx.fillRect(x, 185, 198, 6);
+
+            ctx.fillStyle = '#475569';
+            ctx.fillRect(x + 14, 320, 170, 140);
+            ctx.fillStyle = '#bae6fd';
+            ctx.beginPath();
+            ctx.moveTo(x + 16, 320);
+            ctx.lineTo(x + 182, 320);
+            ctx.lineTo(x + 172, 296);
+            ctx.lineTo(x + 26, 296);
+            ctx.closePath();
+            ctx.fill();
+
+            ctx.fillStyle = '#3b82f6';
+            for (let f = 0; f < 3; f++) {
+              ctx.beginPath();
+              ctx.ellipse(x + 52 + f * 44, 308, 12, 5, -0.15, 0, Math.PI * 2);
+              ctx.fill();
+            }
+          }
+        }
+
+        drawDarkVoidBackground(xStart) {
+          ctx.fillStyle = '#040407';
+          ctx.fillRect(0, 0, VIEW_W, VIEW_H);
+
+          // Keep the spotlight & dancing boy gently centered in Zone 3's visible space
+          const zone3Progress = Math.max(0, this.cameraX - ZONE2_END_COL * TILE);
+          const dancerX = Math.max(
+            xStart + 150,
+            Math.min(VIEW_W - 150, VIEW_W * 0.52 - (zone3Progress * 0.06))
+          );
+          const dancerBaseY = 420;
+
+          const spotGrad = ctx.createRadialGradient(dancerX, 310, 20, dancerX, 310, 220);
+          spotGrad.addColorStop(0, 'rgba(255, 248, 214, 0.32)');
+          spotGrad.addColorStop(0.55, 'rgba(255, 248, 214, 0.11)');
+          spotGrad.addColorStop(1, 'rgba(4, 4, 7, 0)');
+
+          ctx.save();
+          ctx.fillStyle = spotGrad;
+          ctx.beginPath();
+          ctx.moveTo(dancerX - 35, 0);
+          ctx.lineTo(dancerX + 35, 0);
+          ctx.lineTo(dancerX + 190, 480);
+          ctx.lineTo(dancerX - 190, 480);
+          ctx.closePath();
+          ctx.fill();
+
+          ctx.fillStyle = 'rgba(255, 248, 214, 0.14)';
+          ctx.beginPath();
+          ctx.ellipse(dancerX, dancerBaseY + 4, 95, 16, 0, 0, Math.PI * 2);
+          ctx.fill();
+
+          this.drawDancingBoy(dancerX, dancerBaseY);
+          ctx.restore();
+        }
+
+        drawDancingBoy(cx, baseY) {
+          const t = this.time;
+          const groove = Math.sin(t * 4.6);
+          const bounce = Math.abs(Math.sin(t * 4.6)) * -8;
+          const sway = Math.sin(t * 2.3) * 16;
+          const armWaveL = Math.sin(t * 4.6) * 0.6;
+          const armWaveR = Math.cos(t * 4.6) * 0.6;
+
+          ctx.save();
+          ctx.translate(cx + sway, baseY + bounce);
+
+          ctx.save();
+          ctx.translate(-9, -46);
+          ctx.rotate(groove * 0.18);
+          ctx.fillStyle = '#111827';
+          ctx.fillRect(-4, 0, 9, 40);
+          ctx.fillStyle = '#030712';
+          ctx.fillRect(-6, 38, 13, 6);
+          ctx.restore();
+
+          ctx.save();
+          ctx.translate(9, -46);
+          ctx.rotate(-groove * 0.18);
+          ctx.fillStyle = '#1f2937';
+          ctx.fillRect(-4, 0, 9, 40);
+          ctx.fillStyle = '#030712';
+          ctx.fillRect(-4, 38, 13, 6);
+          ctx.restore();
+
+          ctx.fillStyle = '#18181b';
+          ctx.beginPath();
+          ctx.moveTo(-16, -92);
+          ctx.lineTo(16, -92);
+          ctx.lineTo(13, -44);
+          ctx.lineTo(-13, -44);
+          ctx.closePath();
+          ctx.fill();
+
+          ctx.fillStyle = '#f8fafc';
+          ctx.beginPath();
+          ctx.moveTo(-6, -92);
+          ctx.lineTo(6, -92);
+          ctx.lineTo(0, -68);
+          ctx.closePath();
+          ctx.fill();
+
+          ctx.fillStyle = '#dc2626';
+          ctx.fillRect(-1.5, -88, 3, 18);
+
+          ctx.strokeStyle = '#3f3f46';
+          ctx.lineWidth = 1.8;
+          ctx.beginPath();
+          ctx.moveTo(-8, -92);
+          ctx.lineTo(0, -68);
+          ctx.lineTo(8, -92);
+          ctx.stroke();
+
+          ctx.save();
+          ctx.translate(-15, -88);
+          ctx.rotate(0.75 + armWaveL);
+          ctx.fillStyle = '#18181b';
+          ctx.fillRect(-4, 0, 8, 30);
+          ctx.fillStyle = '#fcd5b5';
+          ctx.beginPath();
+          ctx.arc(0, 32, 4, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.restore();
+
+          ctx.save();
+          ctx.translate(15, -88);
+          ctx.rotate(-0.75 + armWaveR);
+          ctx.fillStyle = '#18181b';
+          ctx.fillRect(-4, 0, 8, 30);
+          ctx.fillStyle = '#fcd5b5';
+          ctx.beginPath();
+          ctx.arc(0, 32, 4, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.restore();
+
+          ctx.fillStyle = '#fcd5b5';
+          ctx.beginPath();
+          ctx.arc(0, -104, 11, 0, Math.PI * 2);
+          ctx.fill();
+
+          ctx.fillStyle = '#1c1917';
+          ctx.beginPath();
+          ctx.arc(0, -108, 11.5, Math.PI * 0.9, Math.PI * 2.1);
+          ctx.fill();
+          ctx.fillRect(-10, -114, 14, 5);
+
+          ctx.fillStyle = '#111827';
+          ctx.fillRect(-4.5, -106, 2.2, 2.5);
+          ctx.fillRect(2.3, -106, 2.2, 2.5);
+          ctx.strokeStyle = '#7c2d12';
+          ctx.lineWidth = 1.4;
+          ctx.beginPath();
+          ctx.arc(0, -101, 4, 0.2, Math.PI - 0.2);
+          ctx.stroke();
+
+          ctx.restore();
+        }
+
+        // =========================================================
+        // Zone-Themed Tiles & Obstacles
+        // =========================================================
+        drawTiles() {
+          const startCol = Math.max(0, Math.floor(this.cameraX / TILE));
+          const endCol = Math.min(LEVEL_COLS - 1, Math.ceil((this.cameraX + VIEW_W) / TILE));
+
+          for (let r = 0; r < LEVEL_ROWS; r++) {
+            for (let c = startCol; c <= endCol; c++) {
+              const t = this.level.grid[r][c];
+              if (t === T_EMPTY) continue;
+
+              const zone = getZoneByCol(c);
+              const x = c * TILE;
+              let y = r * TILE;
+
+              const bump = this.bumpingBlocks.find((b) => b.c === c && b.r === r);
+              if (bump) {
+                y -= Math.sin((bump.timer / 0.16) * Math.PI) * 8;
+              }
+
+              if (t === T_GROUND) {
+                this.drawThemedGround(x, y, r, c, zone);
+              } else if (t === T_BRICK) {
+                this.drawThemedBrick(x, y, zone);
+              } else if (t === T_QBLOCK) {
+                this.drawThemedQBlock(x, y, zone);
+              } else if (t === T_USED) {
+                this.drawThemedUsedBlock(x, y, zone);
+              } else if (t === T_SOLID) {
+                this.drawThemedSolidBlock(x, y, zone);
+              } else if (t === T_PIPE_TL) {
+                const meta = this.level.obstacleMeta.get(c);
+                if (meta) {
+                  this.drawThemedTallObstacle(x, y, meta.height, meta.style);
+                }
+              }
+            }
+          }
+        }
+
+        drawThemedGround(x, y, r, c, zone) {
+          if (zone === 1) {
+            if (r === 15) {
+              ctx.fillStyle = '#d4a373';
+              ctx.fillRect(x, y, TILE, 10);
+              ctx.fillStyle = '#b07d4f';
+              ctx.fillRect(x, y + 10, TILE, 4);
+              ctx.fillStyle = '#6b4f35';
+              ctx.fillRect(x, y + 14, TILE, TILE - 14);
+              if (c % 3 === 1) {
+                ctx.fillStyle = '#e5e7eb';
+                ctx.fillRect(x + 8, y + 22, 16, 3);
+              }
+            } else {
+              ctx.fillStyle = '#5c4028';
+              ctx.fillRect(x, y, TILE, TILE);
+            }
+          } else if (zone === 2) {
+            if (r === 15) {
+              ctx.fillStyle = '#e0f2fe';
+              ctx.fillRect(x, y, TILE, 9);
+              ctx.fillStyle = '#7dd3fc';
+              ctx.fillRect(x, y + 9, TILE, 5);
+              ctx.fillStyle = '#ffffff';
+              ctx.fillRect(x + 5, y + 2, 5, 3);
+              ctx.fillRect(x + 19, y + 4, 6, 3);
+              ctx.fillStyle = '#475569';
+              ctx.fillRect(x, y + 14, TILE, TILE - 14);
+            } else {
+              ctx.fillStyle = '#334155';
+              ctx.fillRect(x, y, TILE, TILE);
+            }
+          } else {
+            if (r === 15) {
+              ctx.fillStyle = '#ffffff';
+              ctx.fillRect(x, y, TILE, 16);
+              ctx.fillStyle = '#e2e8f0';
+              ctx.beginPath();
+              ctx.arc(x + 8, y + 16, 8, 0, Math.PI);
+              ctx.arc(x + 24, y + 16, 8, 0, Math.PI);
+              ctx.fill();
+              ctx.fillStyle = '#0f172a';
+              ctx.fillRect(x, y + 22, TILE, TILE - 22);
+            } else {
+              ctx.fillStyle = '#090d16';
+              ctx.fillRect(x, y, TILE, TILE);
+            }
+          }
+        }
+
+        drawZone3TableDetails() {
+          const startCol = Math.max(ZONE2_END_COL, Math.floor(this.cameraX / TILE));
+          const endCol = Math.min(LEVEL_COLS - 1, Math.ceil((this.cameraX + VIEW_W) / TILE));
+          const tableY = 15 * TILE;
+
+          for (let c = startCol; c <= endCol; c++) {
+            if (this.level.grid[15][c] !== T_GROUND) continue;
+            if (this.level.grid[14][c] !== T_EMPTY) continue;
+
+            const x = c * TILE;
+            if (c % 5 === 1) {
+              ctx.strokeStyle = 'rgba(226, 232, 240, 0.85)';
+              ctx.lineWidth = 1.4;
+              ctx.beginPath();
+              ctx.moveTo(x + 11, tableY);
+              ctx.lineTo(x + 21, tableY);
+              ctx.moveTo(x + 16, tableY);
+              ctx.lineTo(x + 16, tableY - 9);
+              ctx.stroke();
+
+              ctx.fillStyle = 'rgba(226, 232, 240, 0.3)';
+              ctx.beginPath();
+              ctx.arc(x + 16, tableY - 13, 5, 0, Math.PI);
+              ctx.lineTo(x + 11, tableY - 17);
+              ctx.lineTo(x + 21, tableY - 17);
+              ctx.closePath();
+              ctx.fill();
+              ctx.stroke();
+
+              ctx.fillStyle = '#991b1b';
+              ctx.beginPath();
+              ctx.arc(x + 16, tableY - 12.5, 4, 0, Math.PI);
+              ctx.fill();
+            } else if (c % 5 === 3) {
+              ctx.fillStyle = '#cbd5e1';
+              ctx.fillRect(x + 6, tableY - 3, 12, 2.5);
+              ctx.fillRect(x + 19, tableY - 4, 8, 3);
+            }
+          }
+        }
+
+        drawThemedBrick(x, y, zone) {
+          if (zone === 1) {
+            ctx.fillStyle = '#b45309';
+            ctx.beginPath();
+            ctx.roundRect(x + 1, y + 2, TILE - 2, TILE - 4, 4);
+            ctx.fill();
+            ctx.strokeStyle = '#78350f';
+            ctx.lineWidth = 2;
+            ctx.stroke();
+            ctx.fillStyle = '#d97706';
+            ctx.fillRect(x + 5, y + 10, TILE - 10, 3);
+            ctx.fillRect(x + 5, y + 19, TILE - 12, 3);
+            ctx.fillStyle = '#f5ecd8';
+            ctx.beginPath();
+            ctx.arc(x + TILE - 7, y + 7, 2.5, 0, Math.PI * 2);
+            ctx.fill();
+          } else if (zone === 2) {
+            ctx.fillStyle = '#bae6fd';
+            ctx.fillRect(x + 1, y + 1, TILE - 2, TILE - 2);
+            ctx.strokeStyle = '#38bdf8';
+            ctx.lineWidth = 2;
+            ctx.strokeRect(x + 1, y + 1, TILE - 2, TILE - 2);
+            ctx.fillStyle = 'rgba(255, 255, 255, 0.65)';
+            ctx.beginPath();
+            ctx.moveTo(x + 5, y + 5);
+            ctx.lineTo(x + 15, y + 5);
+            ctx.lineTo(x + 6, y + 16);
+            ctx.closePath();
+            ctx.fill();
+          } else {
+            ctx.fillStyle = '#cbd5e1';
+            ctx.fillRect(x + 1, y + TILE - 6, TILE - 2, 5);
+            ctx.fillStyle = '#e2e8f0';
+            ctx.beginPath();
+            ctx.arc(x + TILE / 2, y + TILE - 6, 13, Math.PI, 0);
+            ctx.fill();
+            ctx.strokeStyle = '#64748b';
+            ctx.lineWidth = 1.5;
+            ctx.stroke();
+            ctx.fillStyle = '#94a3b8';
+            ctx.beginPath();
+            ctx.arc(x + TILE / 2, y + 9, 3.5, 0, Math.PI * 2);
+            ctx.fill();
+          }
+        }
+
+        drawThemedQBlock(x, y, zone) {
+          const pulse = 0.5 + 0.5 * Math.sin(this.time * 6);
+          if (zone === 1) {
+            ctx.fillStyle = pulse > 0.5 ? '#d97706' : '#f59e0b';
+            ctx.fillRect(x, y, TILE, TILE);
+            ctx.strokeStyle = '#78350f';
+            ctx.lineWidth = 2;
+            ctx.strokeRect(x + 1, y + 1, TILE - 2, TILE - 2);
+            ctx.fillStyle = '#fef3c7';
+            ctx.fillRect(x + 4, y + 4, TILE - 8, 4);
+          } else if (zone === 2) {
+            ctx.fillStyle = pulse > 0.5 ? '#0284c7' : '#0ea5e9';
+            ctx.fillRect(x, y, TILE, TILE);
+            ctx.strokeStyle = '#075985';
+            ctx.lineWidth = 2;
+            ctx.strokeRect(x + 1, y + 1, TILE - 2, TILE - 2);
+          } else {
+            ctx.fillStyle = pulse > 0.5 ? '#ca8a04' : '#eab308';
+            ctx.fillRect(x, y, TILE, TILE);
+            ctx.strokeStyle = '#fef08a';
+            ctx.lineWidth = 2;
+            ctx.strokeRect(x + 1, y + 1, TILE - 2, TILE - 2);
+          }
+
+          ctx.font = 'bold 20px "Courier New", monospace';
+          ctx.textAlign = 'center';
+          ctx.fillStyle = '#1e293b';
+          ctx.fillText('?', x + TILE / 2 + 1, y + 24);
+          ctx.fillStyle = '#ffffff';
+          ctx.fillText('?', x + TILE / 2, y + 23);
+        }
+
+        drawThemedUsedBlock(x, y, zone) {
+          ctx.fillStyle = zone === 2 ? '#475569' : (zone === 3 ? '#334155' : '#78716c');
+          ctx.fillRect(x, y, TILE, TILE);
+          ctx.strokeStyle = '#1e293b';
+          ctx.lineWidth = 2;
+          ctx.strokeRect(x + 1, y + 1, TILE - 2, TILE - 2);
+        }
+
+        drawThemedSolidBlock(x, y, zone) {
+          if (zone === 1) {
+            ctx.fillStyle = '#e2e8f0';
+            ctx.beginPath();
+            ctx.roundRect(x + 3, y + 6, TILE - 6, TILE - 7, 4);
+            ctx.fill();
+            ctx.fillStyle = '#dc2626';
+            ctx.fillRect(x + 5, y + 1, TILE - 10, 6);
+            ctx.fillStyle = '#f59e0b';
+            ctx.fillRect(x + 4, y + 14, TILE - 8, 9);
+          } else if (zone === 2) {
+            ctx.fillStyle = '#a16207';
+            ctx.fillRect(x + 1, y + 1, TILE - 2, TILE - 2);
+            ctx.strokeStyle = '#713f12';
+            ctx.lineWidth = 2;
+            ctx.strokeRect(x + 1, y + 1, TILE - 2, TILE - 2);
+            ctx.fillRect(x + 2, y + 10, TILE - 4, 2);
+            ctx.fillRect(x + 2, y + 20, TILE - 4, 2);
+          } else {
+            ctx.fillStyle = '#64748b';
+            ctx.fillRect(x + 1, y + 1, TILE - 2, TILE - 2);
+            ctx.strokeStyle = '#cbd5e1';
+            ctx.lineWidth = 2;
+            ctx.strokeRect(x + 1, y + 1, TILE - 2, TILE - 2);
+            ctx.fillStyle = '#94a3b8';
+            ctx.fillRect(x + 5, y + 5, TILE - 10, TILE - 10);
+          }
+        }
+
+        drawThemedTallObstacle(x, y, height, style) {
+          const w = TILE * 2;
+          const h = height * TILE;
+
+          if (style === 'toaster') {
+            ctx.fillStyle = '#f59e0b';
+            ctx.beginPath();
+            ctx.roundRect(x + 10, y + 2, 18, 16, 4);
+            ctx.roundRect(x + 36, y + 2, 18, 16, 4);
+            ctx.fill();
+
+            ctx.fillStyle = '#cbd5e1';
+            ctx.beginPath();
+            ctx.roundRect(x + 4, y + 12, w - 8, h - 12, 8);
+            ctx.fill();
+            ctx.strokeStyle = '#475569';
+            ctx.lineWidth = 2;
+            ctx.stroke();
+
+            ctx.fillStyle = '#1e293b';
+            ctx.fillRect(x + w - 10, y + 26, 8, 5);
+            ctx.fillStyle = 'rgba(255,255,255,0.6)';
+            ctx.fillRect(x + 10, y + 18, 6, h - 26);
+          } else if (style === 'pots') {
+            ctx.fillStyle = '#94a3b8';
+            ctx.fillRect(x + 4, y + h - 38, w - 8, 38);
+            ctx.strokeStyle = '#334155';
+            ctx.lineWidth = 2;
+            ctx.strokeRect(x + 4, y + h - 38, w - 8, 38);
+            ctx.fillStyle = '#d97706';
+            ctx.fillRect(x + 8, y + h - 68, w - 16, 30);
+            ctx.strokeRect(x + 8, y + h - 68, w - 16, 30);
+            ctx.fillStyle = '#e2e8f0';
+            ctx.fillRect(x + 12, y + 8, w - 24, h - 76);
+            ctx.strokeRect(x + 12, y + 8, w - 24, h - 76);
+            ctx.fillStyle = '#dc2626';
+            ctx.beginPath();
+            ctx.arc(x + w / 2, y + 6, 5, 0, Math.PI * 2);
+            ctx.fill();
+          } else if (style === 'blender') {
+            ctx.fillStyle = '#dc2626';
+            ctx.beginPath();
+            ctx.roundRect(x + 10, y + h - 22, w - 20, 22, 4);
+            ctx.fill();
+            ctx.fillStyle = 'rgba(186, 230, 253, 0.75)';
+            ctx.beginPath();
+            ctx.moveTo(x + 12, y + 8);
+            ctx.lineTo(x + w - 12, y + 8);
+            ctx.lineTo(x + w - 16, y + h - 22);
+            ctx.lineTo(x + 16, y + h - 22);
+            ctx.closePath();
+            ctx.fill();
+            ctx.strokeStyle = '#475569';
+            ctx.lineWidth = 2;
+            ctx.stroke();
+            ctx.fillStyle = '#1e293b';
+            ctx.fillRect(x + 10, y + 2, w - 20, 6);
+          } else if (style === 'crates') {
+            for (let i = 0; i < height; i++) {
+              const cy = y + i * TILE;
+              ctx.fillStyle = i % 2 === 0 ? '#a16207' : '#854d0e';
+              ctx.fillRect(x + 2, cy + 1, w - 4, TILE - 2);
+              ctx.strokeStyle = '#422006';
+              ctx.lineWidth = 2;
+              ctx.strokeRect(x + 2, cy + 1, w - 4, TILE - 2);
+              ctx.fillStyle = '#713f12';
+              ctx.fillRect(x + 4, cy + 10, w - 8, 2);
+              ctx.fillRect(x + 4, cy + 21, w - 8, 2);
+            }
+            ctx.fillStyle = '#60a5fa';
+            ctx.beginPath();
+            ctx.moveTo(x + 22, y + 2);
+            ctx.lineTo(x + 14, y - 6);
+            ctx.lineTo(x + 30, y - 6);
+            ctx.closePath();
+            ctx.fill();
+          } else if (style === 'buckets') {
+            ctx.fillStyle = '#94a3b8';
+            ctx.beginPath();
+            ctx.moveTo(x + 6, y + h - 32);
+            ctx.lineTo(x + 32, y + h - 32);
+            ctx.lineTo(x + 28, y + h);
+            ctx.lineTo(x + 10, y + h);
+            ctx.closePath();
+            ctx.fill();
+            ctx.strokeStyle = '#334155';
+            ctx.lineWidth = 2;
+            ctx.stroke();
+
+            ctx.fillStyle = '#ca8a04';
+            ctx.fillRect(x + 40, y + 10, 6, h - 10);
+            ctx.fillRect(x + 30, y + 10, 26, 4);
+            ctx.fillStyle = '#e2e8f0';
+            ctx.beginPath();
+            ctx.arc(x + 43, y + 24, 9, 0, Math.PI);
+            ctx.fill();
+          } else if (style === 'candelabra') {
+            const cx = x + w / 2;
+            ctx.fillStyle = '#eab308';
+            ctx.fillRect(cx - 4, y + 14, 8, h - 18);
+            ctx.fillRect(cx - 16, y + h - 8, 32, 8);
+            ctx.fillRect(x + 10, y + 26, w - 20, 5);
+            const candleXs = [x + 12, cx, x + w - 12];
+            candleXs.forEach((kx, idx) => {
+              const ky = idx === 1 ? y + 6 : y + 14;
+              ctx.fillStyle = '#fef9c3';
+              ctx.fillRect(kx - 3, ky, 6, 14);
+              const flick = Math.sin(this.time * 14 + idx) * 1.5;
+              ctx.fillStyle = '#f97316';
+              ctx.beginPath();
+              ctx.ellipse(kx + flick * 0.4, ky - 5, 3.5, 6, 0, 0, Math.PI * 2);
+              ctx.fill();
+              ctx.fillStyle = '#fef08a';
+              ctx.beginPath();
+              ctx.ellipse(kx + flick * 0.4, ky - 4, 1.8, 3.5, 0, 0, Math.PI * 2);
+              ctx.fill();
+            });
+          } else if (style === 'champagne') {
+            const cx = x + w / 2;
+            ctx.fillStyle = '#94a3b8';
+            ctx.fillRect(cx - 3, y + 32, 6, h - 36);
+            ctx.fillRect(cx - 14, y + h - 6, 28, 6);
+            ctx.fillStyle = '#15803d';
+            ctx.save();
+            ctx.translate(cx + 4, y + 14);
+            ctx.rotate(0.25);
+            ctx.fillRect(-4, -14, 8, 22);
+            ctx.fillStyle = '#facc15';
+            ctx.fillRect(-4, -14, 8, 5);
+            ctx.restore();
+            ctx.fillStyle = '#e2e8f0';
+            ctx.beginPath();
+            ctx.moveTo(x + 14, y + 12);
+            ctx.lineTo(x + w - 14, y + 12);
+            ctx.lineTo(x + w - 18, y + 36);
+            ctx.lineTo(x + 18, y + 36);
+            ctx.closePath();
+            ctx.fill();
+            ctx.strokeStyle = '#64748b';
+            ctx.lineWidth = 2;
+            ctx.stroke();
+          }
+        }
+
+        drawCoins() {
+          for (const c of this.level.coins) {
+            if (c.collected) continue;
+            if (c.x < this.cameraX - 24 || c.x > this.cameraX + VIEW_W + 24) continue;
+            const spin = Math.abs(Math.cos(this.time * 5 + c.bobOffset));
+            const w = Math.max(3, 10 * spin);
+            const bob = Math.sin(this.time * 4 + c.bobOffset) * 2.5;
+
+            ctx.fillStyle = '#facc15';
+            ctx.beginPath();
+            ctx.ellipse(c.x, c.y + bob, w, 11, 0, 0, Math.PI * 2);
+            ctx.fill();
+
+            ctx.strokeStyle = '#ca8a04';
+            ctx.lineWidth = 1.5;
+            ctx.stroke();
+
+            if (w > 5) {
+              ctx.fillStyle = '#fef08a';
+              ctx.fillRect(c.x - 1.5, c.y + bob - 5, 3, 10);
+            }
+          }
+        }
+
+        drawFlagpole() {
+          const fp = this.level.flagpole;
+          if (fp.x < this.cameraX - 60 || fp.x > this.cameraX + VIEW_W + 60) return;
+
+          ctx.fillStyle = '#e2e8f0';
+          ctx.fillRect(fp.x, fp.topY, 6, fp.bottomY - fp.topY);
+          ctx.fillStyle = '#facc15';
+          ctx.beginPath();
+          ctx.arc(fp.x + 3, fp.topY, 7, 0, Math.PI * 2);
+          ctx.fill();
+
+          ctx.fillStyle = '#ef4444';
+          ctx.beginPath();
+          ctx.moveTo(fp.x + 6, fp.flagY);
+          ctx.lineTo(fp.x + 42, fp.flagY + 13);
+          ctx.lineTo(fp.x + 6, fp.flagY + 26);
+          ctx.closePath();
+          ctx.fill();
+        }
+
+        drawCastle() {
+          const cs = this.level.castle;
+          if (cs.x + 140 < this.cameraX || cs.x > this.cameraX + VIEW_W) return;
+
+          ctx.fillStyle = '#475569';
+          ctx.fillRect(cs.x, cs.y + 32, 128, 96);
+          ctx.fillRect(cs.x + 28, cs.y, 72, 48);
+
+          ctx.fillStyle = '#334155';
+          for (let i = 0; i < 6; i++) {
+            ctx.fillRect(cs.x + i * 22, cs.y + 24, 14, 10);
+          }
+          for (let i = 0; i < 3; i++) {
+            ctx.fillRect(cs.x + 30 + i * 26, cs.y - 8, 16, 10);
+          }
+
+          ctx.fillStyle = '#fbbf24';
+          ctx.beginPath();
+          ctx.roundRect(cs.x + 46, cs.y + 74, 36, 54, [18, 18, 0, 0]);
+          ctx.fill();
+        }
+
+        drawHUD() {
+          ctx.fillStyle = 'rgba(15, 23, 42, 0.72)';
+          ctx.fillRect(0, 0, VIEW_W, 42);
+
+          const zone = this.getCurrentZone();
+          const zoneLabel = zone === 1 ? '1: KITCHEN' : (zone === 2 ? '2: FISH MARKET' : '3: DARK VOID');
+
+          ctx.font = 'bold 16px "Courier New", monospace';
+          ctx.fillStyle = '#ffffff';
+          ctx.textAlign = 'left';
+          ctx.fillText(`SCORE:${String(this.score).padStart(6, '0')}`, 18, 27);
+
+          ctx.fillStyle = '#facc15';
+          ctx.fillText(`COINS:${String(this.coinsCount).padStart(2, '0')}`, 195, 27);
+
+          ctx.fillStyle = '#fb7185';
+          ctx.fillText(`LIVES:${this.lives}`, 320, 27);
+
+          ctx.fillStyle = this.player.isSuper ? '#60a5fa' : '#cbd5e1';
+          ctx.fillText(this.player.isSuper ? 'SUPER' : 'NORMAL', 425, 27);
+
+          ctx.fillStyle = '#fde68a';
+          ctx.fillText(`ZONE ${zoneLabel}`, 525, 27);
+
+          ctx.textAlign = 'right';
+          ctx.fillStyle = sfx.muted ? '#94a3b8' : '#4ade80';
+          ctx.fillText(sfx.muted ? 'SOUND:OFF' : 'SOUND:ON', VIEW_W - 18, 27);
+        }
+
+        drawOverlays() {
+          if (this.state === 'start') {
+            this.drawCenterCard(
+              'SUPER MAYO & FISH BROS.',
+              [
+                'Cross the Kitchen, Fish Market & Dark Void!',
+                'Stomp Mayonnaise Jars & grab Blue/Silver Fish!',
+                '',
+                'Move: A / D or Arrow Keys   |   Jump: W / Up / Space',
+                '',
+                'Press ENTER, SPACE, or CLICK to Start'
+              ],
+              '#fbbf24'
+            );
+          } else if (this.state === 'gameover') {
+            this.drawCenterCard(
+              'GAME OVER',
+              [
+                `Final Score: ${this.score}`,
+                `Coins Collected: ${this.coinsCount}`,
+                '',
+                'Press ENTER, SPACE, or CLICK to Try Again'
+              ],
+              '#f87171'
+            );
+          } else if (this.state === 'win') {
+            this.drawCenterCard(
+              'YOU WIN!',
+              [
+                'You cleared all 3 Zones!',
+                `Final Score: ${this.score}`,
+                `Coins Collected: ${this.coinsCount}`,
+                '',
+                'Press ENTER, SPACE, or CLICK to Play Again'
+              ],
+              '#4ade80'
+            );
+          }
+        }
+
+        drawCenterCard(title, lines, accentColor) {
+          ctx.fillStyle = 'rgba(10, 14, 26, 0.72)';
+          ctx.fillRect(0, 42, VIEW_W, VIEW_H - 42);
+
+          const cardW = 620;
+          const cardH = 260;
+          const cx = (VIEW_W - cardW) / 2;
+          const cy = (VIEW_H - cardH) / 2 + 12;
+
+          ctx.fillStyle = '#1e293b';
+          ctx.strokeStyle = accentColor;
+          ctx.lineWidth = 4;
+          ctx.beginPath();
+          ctx.roundRect(cx, cy, cardW, cardH, 12);
+          ctx.fill();
+          ctx.stroke();
+
+          ctx.textAlign = 'center';
+          ctx.fillStyle = accentColor;
+          ctx.font = 'bold 30px "Courier New", monospace';
+          ctx.fillText(title, VIEW_W / 2, cy + 54);
+
+          ctx.fillStyle = '#e2e8f0';
+          ctx.font = '16px "Courier New", monospace';
+          lines.forEach((line, idx) => {
+            ctx.fillText(line, VIEW_W / 2, cy + 98 + idx * 24);
+          });
+        }
+      }
+
+      const game = new Game();
+
+      // =========================================================
+      // Main Loop
+      // =========================================================
+      let lastTime = performance.now();
+      function loop(now) {
+        const dt = Math.min(0.033, (now - lastTime) / 1000);
+        lastTime = now;
+
+        game.update(dt);
+        game.render();
+
+        requestAnimationFrame(loop);
+      }
+
+      requestAnimationFrame(loop);
+    })();
+  </script>
+</body>
+</html>
